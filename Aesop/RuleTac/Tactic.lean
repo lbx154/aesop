@@ -6,8 +6,10 @@ Authors: Jannis Limperg, Kaiyu Yang
 
 import Aesop.RuleTac.Basic
 import Aesop.Script.Step
+import Lean
 
 open Lean Lean.Meta Lean.Elab.Tactic
+open Lean.Meta
 open Lean.Elab.Tactic (TacticM evalTactic withoutRecover)
 
 namespace Aesop.RuleTac
@@ -77,10 +79,33 @@ unsafe def tacGenImpl (decl : Name) : RuleTac := λ input => do
   let suggestions ← tacGen input.goal
   let mut apps := Array.mkEmpty suggestions.size
   let mut errors : Array (String × Exception) := Array.mkEmpty suggestions.size
+  let initGoalState ← Lean.Meta.ppGoal input.goal
+  let initGoalStr := toString initGoalState
+
+  -- 生成当前目标的唯一ID
+  let currentGoalId := s!"goal_{input.goal.name}"
+
+  -- 输出探索开始信息
+  IO.print "\n"
+  IO.print "🔍 [Aesop.LLM] 开始探索新目标\n"
+  IO.print s!"NODE_TYPE:GOAL|NODE_ID:{currentGoalId}\n"
+  IO.print s!"📋 目标状态:\n{initGoalStr}\n"
+  IO.print s!"🎯 共获得 {suggestions.size} 个候选策略\n"
+  IO.print "============================================================\n"
+
   for (tacticStr, successProbability) in suggestions do
     initialState.restore
     let env ← getEnv
+    let idx := suggestions.toList.indexOf (tacticStr, successProbability)
     try
+      -- 生成策略的唯一ID
+      let strategyId := s!"strategy_{idx + 1}_{currentGoalId}"
+
+      -- 输出当前尝试的策略信息
+      IO.print "\n"
+      IO.print s!"🚀 [{idx + 1}/{suggestions.size}] 尝试策略: {tacticStr}\n"
+      IO.print s!"📊 成功概率: {Float.round (successProbability * 100.0) / 100.0}\n"
+
       let some successProbability := some (Percent.ofFloat' successProbability)
         | throwError "invalid success probability '{successProbability}', must be between 0 and 1"
       let .ok stx :=
@@ -105,10 +130,55 @@ unsafe def tacGenImpl (decl : Name) : RuleTac := λ input => do
         successProbability? := successProbability
         postState
       }
+
+      -- 输出策略应用成功的详细信息
+      let isComplete := postGoals.isEmpty
+      IO.print s!"NODE_TYPE:STRATEGY|NODE_ID:{strategyId}|PARENT_ID:{currentGoalId}|STATUS:SUCCESS|COMPLETE:{isComplete}\n"
+      IO.print "✅ 策略应用成功!\n"
+      if isComplete then
+        IO.print "🎉 目标已完全解决!\n"
+      else
+        IO.print s!"🌿 产生 {postGoals.size} 个子目标:\n"
+        for subgoalIdx in [0:postGoals.size] do
+          let postGoal := postGoals[subgoalIdx]!
+          let subgoalId := s!"goal_{postGoal.mvarId.name}"
+          let postGoalState ← Lean.Meta.ppGoal postGoal.mvarId
+          let postGoalStr := toString postGoalState
+          IO.print s!"NODE_TYPE:GOAL|NODE_ID:{subgoalId}|PARENT_ID:{strategyId}\n"
+          IO.print "  📌 子目标:\n"
+          -- 缩进显示子目标内容
+          for line in postGoalStr.splitOn "\n" do
+            if line.trim != "" then
+              IO.print s!"    {line}\n"
+
+      IO.print "----------------------------------------\n"
+
     catch e =>
+      -- 生成策略的唯一ID（即使失败也需要ID）
+      let strategyId := s!"strategy_{idx + 1}_{currentGoalId}"
+
+      -- 输出策略失败信息
+      IO.print s!"NODE_TYPE:STRATEGY|NODE_ID:{strategyId}|PARENT_ID:{currentGoalId}|STATUS:FAILED\n"
+      IO.print s!"❌ 策略失败: {tacticStr}\n"
+      let errorMsg ← e.toMessageData.toString
+      IO.print s!"💥 错误详情: {errorMsg}\n"
       errors := errors.push (tacticStr, e)
-  if apps.isEmpty then throwError
-    "Failed to apply any tactics generated. Errors:{indentD $ MessageData.joinSep (errors.toList.map (λ (tac, e) => m!"{tac}: {e.toMessageData}")) "\n"}"
+      IO.print "----------------------------------------\n"
+
+  -- 输出探索总结
+  IO.print "\n"
+  IO.print "📈 探索总结:\n"
+  IO.print s!"  • 成功策略: {apps.size}\n"
+  IO.print s!"  • 失败策略: {errors.size}\n"
+  IO.print s!"  • 总计尝试: {suggestions.size}\n"
+
+  if apps.isEmpty then
+    IO.print "💥 所有策略均失败，探索终止\n"
+    throwError "Failed to apply any tactics generated. Errors:{indentD $ MessageData.joinSep (errors.toList.map (λ (tac, e) => m!"{tac}: {e.toMessageData}")) "\n"}"
+  else
+    IO.print s!"🎯 找到 {apps.size} 个可行路径\n"
+
+  IO.print "============================================================\n"
   return ⟨apps⟩
 
 -- Precondition: `decl` has type `TacGen`.
